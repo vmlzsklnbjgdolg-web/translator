@@ -1,0 +1,229 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/me/translator
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.me.translator'
+              compileSdk 34
+              defaultConfig { applicationId 'com.me.translator'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+              implementation 'com.google.mlkit:text-recognition:16.0.1'
+              implementation 'com.google.mlkit:translate:17.0.3'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <application android:label="مترجمي">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".BubbleService" android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/me/translator/MainActivity.java <<'EOF'
+          package com.me.translator;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  Button start = new Button(this);
+                  start.setText("ابدأ الترجمة");
+                  start.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                          return;
+                      }
+                      MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                      startActivityForResult(m.createScreenCaptureIntent(), 1);
+                  });
+                  setContentView(start);
+              }
+              @Override protected void onActivityResult(int req, int result, Intent data) {
+                  if (result != RESULT_OK) return;
+                  startForegroundService(new Intent(this, BubbleService.class)
+                          .putExtra("code", result).putExtra("data", data));
+                  moveTaskToBack(true);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/me/translator/BubbleService.java <<'EOF'
+          package com.me.translator;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.*;
+          import android.widget.*;
+          import com.google.mlkit.nl.translate.*;
+          import com.google.mlkit.vision.common.InputImage;
+          import com.google.mlkit.vision.text.*;
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+
+          public class BubbleService extends Service {
+              WindowManager wm;
+              TextView bubble;
+              FrameLayout overlay;
+              MediaProjection projection;
+              VirtualDisplay display;
+              ImageReader reader;
+              boolean wanted;
+              int w, h;
+              final Handler main = new Handler(Looper.getMainLooper());
+              final TextRecognizer ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+              final Translator translator = Translation.getClient(new TranslatorOptions.Builder()
+                      .setSourceLanguage(TranslateLanguage.ENGLISH)
+                      .setTargetLanguage(TranslateLanguage.ARABIC).build());
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  if (i == null || projection != null) return START_NOT_STICKY;
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("t", "Translator", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "t").setContentTitle("مترجمي شغال")
+                          .setSmallIcon(android.R.drawable.ic_menu_view).build());
+
+                  wm = getSystemService(WindowManager.class);
+                  DisplayMetrics d = new DisplayMetrics();
+                  wm.getDefaultDisplay().getRealMetrics(d);
+                  w = d.widthPixels; h = d.heightPixels;
+
+                  projection = getSystemService(MediaProjectionManager.class)
+                          .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override public void onStop() { stopSelf(); }
+                  }, main);
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+                  reader.setOnImageAvailableListener(r -> {
+                      Image img = r.acquireLatestImage();
+                      if (img == null) return;
+                      if (wanted) {
+                          wanted = false;
+                          Image.Plane p = img.getPlanes()[0];
+                          Bitmap bmp = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), h, Bitmap.Config.ARGB_8888);
+                          bmp.copyPixelsFromBuffer(p.getBuffer());
+                          bubble.setVisibility(View.VISIBLE);
+                          read(bmp);
+                      }
+                      img.close();
+                  }, main);
+                  display = projection.createVirtualDisplay("s", w, h, d.densityDpi, 0, reader.getSurface(), null, null);
+
+                  bubble = new TextView(this);
+                  bubble.setText("  ع  ");
+                  bubble.setTextSize(28);
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setBackgroundColor(0xDD1565C0);
+                  bubble.setOnClickListener(v -> {
+                      clear();
+                      wanted = true;
+                      bubble.setVisibility(View.INVISIBLE);
+                  });
+                  bubble.setOnLongClickListener(v -> { stopSelf(); return true; });
+                  WindowManager.LayoutParams lp = params(-2, -2);
+                  lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+                  wm.addView(bubble, lp);
+                  return START_NOT_STICKY;
+              }
+
+              WindowManager.LayoutParams params(int width, int height) {
+                  return new WindowManager.LayoutParams(width, height,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT);
+              }
+
+              void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+              void read(Bitmap bmp) {
+                  toast("جاري الترجمة… (أول مرة بتحمّل القاموس)");
+                  translator.downloadModelIfNeeded()
+                          .addOnFailureListener(e -> toast("شغّل النت عشان يتحمّل القاموس"))
+                          .addOnSuccessListener(x -> ocr.process(InputImage.fromBitmap(bmp, 0))
+                                  .addOnSuccessListener(this::show));
+              }
+
+              void show(Text text) {
+                  clear();
+                  if (text.getTextBlocks().isEmpty()) { toast("ما لقيت نص إنجليزي"); return; }
+                  overlay = new FrameLayout(this);
+                  overlay.setOnClickListener(v -> clear());
+                  wm.addView(overlay, params(-1, -1));
+                  FrameLayout target = overlay;
+                  for (Text.TextBlock block : text.getTextBlocks()) {
+                      Rect r = block.getBoundingBox();
+                      if (r == null) continue;
+                      translator.translate(block.getText().replace("\n", " ")).addOnSuccessListener(ar -> {
+                          TextView t = new TextView(this);
+                          t.setText(ar);
+                          t.setTextColor(Color.WHITE);
+                          t.setBackgroundColor(0xF0000000);
+                          t.setTextSize(13);
+                          FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(r.width(), -2);
+                          p.leftMargin = r.left;
+                          p.topMargin = r.top;
+                          target.addView(t, p);
+                      });
+                  }
+              }
+
+              void clear() {
+                  if (overlay != null) wm.removeView(overlay);
+                  overlay = null;
+              }
+
+              @Override public void onDestroy() {
+                  clear();
+                  if (bubble != null) wm.removeView(bubble);
+                  if (display != null) display.release();
+                  if (projection != null) projection.stop();
+                  translator.close();
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: translator-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
